@@ -1,0 +1,88 @@
+name: deploy-azure
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_infrastructure:
+        description: Deploy or update Azure infrastructure
+        required: true
+        type: boolean
+        default: false
+      promote_slot:
+        description: Swap staging into production after health checks
+        required: true
+        type: boolean
+        default: false
+permissions:
+  id-token: write
+  contents: read
+env:
+  RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+  LOCATION: ${{ vars.AZURE_LOCATION }}
+  NAME_PREFIX: ${{ vars.AZURE_NAME_PREFIX }}
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy Bicep infrastructure
+        if: ${{ inputs.deploy_infrastructure }}
+        uses: azure/arm-deploy@v2
+        with:
+          subscriptionId: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          resourceGroupName: ${{ env.RESOURCE_GROUP }}
+          template: infra/main.bicep
+          parameters: namePrefix=${{ env.NAME_PREFIX }} location=${{ env.LOCATION }}
+          failOnStdErr: false
+      - name: Resolve resource names
+        id: names
+        shell: bash
+        run: |
+          WEB=$(az resource list -g "$RESOURCE_GROUP" --resource-type Microsoft.Web/sites --query "[?kind=='app,linux'].name | [0]" -o tsv)
+          FUNC=$(az resource list -g "$RESOURCE_GROUP" --resource-type Microsoft.Web/sites --query "[?kind=='functionapp'].name | [0]" -o tsv)
+          test -n "$WEB" && test -n "$FUNC"
+          echo "web=$WEB" >> "$GITHUB_OUTPUT"
+          echo "function=$FUNC" >> "$GITHUB_OUTPUT"
+      - name: Build and publish API
+        run: dotnet publish src/Contoso.Platform.Api/Contoso.Platform.Api.csproj -c Release -o ./publish/api
+      - name: Deploy API to staging slot
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ steps.names.outputs.web }}
+          slot-name: staging
+          package: ./publish/api
+      - name: Smoke test staging API
+        shell: bash
+        run: |
+          URL="https://${{ steps.names.outputs.web }}-staging.azurewebsites.net"
+          for attempt in {1..18}; do
+            if curl --fail --silent "$URL/health/live"; then exit 0; fi
+            sleep 10
+          done
+          echo "Staging health check failed: $URL"; exit 1
+      - name: Publish Functions package
+        run: dotnet publish src/Contoso.Platform.Functions/Contoso.Platform.Functions.csproj -c Release -o ./publish/functions
+      - name: Deploy Functions package
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ steps.names.outputs.function }}
+          package: ./publish/functions
+      - name: Smoke test Function endpoint
+        shell: bash
+        run: |
+          URL="https://${{ steps.names.outputs.function }}.azurewebsites.net/api/health"
+          for attempt in {1..18}; do
+            if curl --fail --silent "$URL"; then exit 0; fi
+            sleep 10
+          done
+          echo "Function health check failed: $URL"; exit 1
+      - name: Swap staging into production
+        if: ${{ inputs.promote_slot }}
+        run: az webapp deployment slot swap --resource-group "$RESOURCE_GROUP" --name "${{ steps.names.outputs.web }}" --slot staging --target-slot production
