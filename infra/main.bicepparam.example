@@ -1,0 +1,6 @@
+using './main.bicep'
+
+param namePrefix = 'azproveit'
+param location = 'centralindia'
+param appServiceSku = 'P1v3'
+param functionSku = 'EP1'
